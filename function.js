@@ -3,6 +3,25 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 
 // supabase/functions/_shared/game.ts
 var colors = ["Красный", "Синий", "Зелёный", "Жёлтый"];
+var avatars = [
+  "🦊",
+  "🐼",
+  "🐯",
+  "🐸",
+  "🐺",
+  "🐧",
+  "🦁",
+  "🐙",
+  "🐲",
+  "🦉",
+  "🤖",
+  "👾",
+  "🦄",
+  "🐱",
+  "🐨",
+  "🦖"
+];
+var avatarOK = (v) => Number.isInteger(v) && v >= 0 && v < avatars.length;
 var defaults = {
   max: 10,
   time: 120,
@@ -31,6 +50,7 @@ function room(code) {
     end: 0,
     race: "",
     spot: 0,
+    effect: null,
     winner: "",
     log: [],
     ids: []
@@ -70,14 +90,17 @@ function view(r, id) {
     host: index(r.host),
     race: index(r.race),
     winner: index(r.winner),
-    players: players.map(({ name, ready, online, hand, moves, taken }) => ({
-      name,
-      ready,
-      online,
-      count: hand.length,
-      moves,
-      taken
-    }))
+    players: players.map(
+      ({ name, ready, online, hand, moves, taken, avatar }, i) => ({
+        avatar: avatar ?? i,
+        name,
+        ready,
+        online,
+        count: hand.length,
+        moves,
+        taken
+      })
+    )
   };
 }
 function act(r, id, a, t = Date.now()) {
@@ -128,6 +151,7 @@ function act(r, id, a, t = Date.now()) {
     p = {
       id,
       name: a.name.trim(),
+      avatar: avatarOK(a.avatar) ? a.avatar : ps.length,
       ready: false,
       online: true,
       seen: t,
@@ -167,10 +191,13 @@ function act(r, id, a, t = Date.now()) {
   if (r.ids.includes(a.op)) return;
   check(r.phase !== "closed", "Комната закрыта");
   const seatUpdate = k === "ready" && r.phase === "lobby" && typeof a.ready === "boolean";
-  if (k !== "chat" && !seatUpdate)
+  if (k !== "chat" && k !== "avatar" && !seatUpdate)
     check(a.rev === r.rev, "Состояние изменилось. Повторите действие");
   const isHost = id === r.host;
-  if (k === "chat") {
+  if (k === "avatar") {
+    check(avatarOK(a.avatar), "Выберите аватар");
+    p.avatar = a.avatar;
+  } else if (k === "chat") {
     check(typeof a.text === "string" && a.text.trim() && a.text.length <= 240);
     log(a.text.trim(), p.name);
   } else if (k === "close") {
@@ -218,6 +245,7 @@ function act(r, id, a, t = Date.now()) {
       }
       const c = r.deck.pop(), f = face(c);
       r.phase = "play";
+      r.effect = null;
       r.pile = [c];
       r.turn = Math.floor(Math.random() * r.players.length);
       r.dir = f === "⇄" ? -1 : 1;
@@ -266,11 +294,34 @@ function act(r, id, a, t = Date.now()) {
         );
         const f = face(c), col = c >= 100 ? a.color : color(c);
         check(Number.isInteger(col) && col >= 0 && col < 4, "Выберите цвет");
+        const actor = ps.indexOf(p);
+        const target = a.target ?? -1;
+        check(
+          target === -1 || f === "7" && p.hand.length > 1 && Number.isInteger(target) && target >= 0 && target < ps.length && target !== actor,
+          "Выберите соперника"
+        );
         p.moves++;
         p.hand.splice(p.hand.indexOf(c), 1);
         r.pile.push(c);
         r.color = col;
         log(p.name + " → " + f + " · " + colors[col]);
+        let recipient = actor;
+        const single = p.hand.length === 1;
+        r.race = "";
+        if (p.hand.length && f === "0") {
+          const hands = ps.map((x) => x.hand);
+          for (let i = 0; i < ps.length; i++)
+            ps[(i - r.dir + ps.length) % ps.length].hand = hands[i];
+          recipient = (actor - r.dir + ps.length) % ps.length;
+          log(
+            "0 · Все передают карты " + (r.dir === 1 ? "против часовой стрелки" : "по часовой стрелке")
+          );
+        } else if (target !== -1) {
+          [p.hand, ps[target].hand] = [ps[target].hand, p.hand];
+          recipient = target;
+          log("7 · Обмен: " + p.name + " ↔ " + ps[target].name);
+        }
+        r.effect = { seq: r.rev + 1, actor, card: c, target };
         if (f === "⇄") r.dir *= -1;
         if (f.startsWith("+")) r.debt += Number(f);
         next(f === "⊘" || f === "⇄" && ps.length === 2 ? 2 : 1);
@@ -279,17 +330,17 @@ function act(r, id, a, t = Date.now()) {
           r.winner = id;
           r.end = r.debt = 0;
           log("Победа · " + p.name);
-        } else if (p.hand.length === 1 && r.rules.uno) {
-          r.race = id;
+        } else if (single && r.rules.uno) {
+          r.race = ps[recipient].id;
           r.spot = Math.random();
         }
       }
-      if (k !== "play" || p.hand.length !== 1) r.race = "";
+      if (k !== "play") r.race = "";
     }
   }
   r.ids.push(a.op);
   if (r.ids.length > 256) r.ids.shift();
-  if (k !== "chat") bump();
+  if (k !== "chat" && k !== "avatar") bump();
 }
 
 // supabase/functions/_shared/service.ts
@@ -308,7 +359,7 @@ async function request(db, id, a) {
       r.rules.max = a.max;
     }
     act(r, id, create ? { ...a, kind: "join" } : a);
-    const notify = r.rev !== before || a.kind === "chat";
+    const notify = r.rev !== before || a.kind === "chat" || a.kind === "avatar";
     if (a.kind === "read" && !notify || await db.put(r, row?.version || 0, notify))
       return a.kind === "leave" ? null : {
         ...view(r, id),
