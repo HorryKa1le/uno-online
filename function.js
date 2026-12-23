@@ -166,7 +166,8 @@ function act(r, id, a, t = Date.now()) {
   check(typeof a.op === "string" && a.op.length <= 64);
   if (r.ids.includes(a.op)) return;
   check(r.phase !== "closed", "Комната закрыта");
-  if (k !== "chat")
+  const seatUpdate = k === "ready" && r.phase === "lobby" && typeof a.ready === "boolean";
+  if (k !== "chat" && !seatUpdate)
     check(a.rev === r.rev, "Состояние изменилось. Повторите действие");
   const isHost = id === r.host;
   if (k === "chat") {
@@ -177,7 +178,7 @@ function act(r, id, a, t = Date.now()) {
     r.phase = "closed";
   } else if (k === "leave") {
     log(p.name + " выходит");
-    if (r.phase === "play") {
+    if (r.phase === "play" || r.phase === "done") {
       p.online = false;
       p.seen = t - 61e3;
     } else ps.splice(ps.indexOf(p), 1);
@@ -187,12 +188,13 @@ function act(r, id, a, t = Date.now()) {
     check(isHost && r.phase === "done");
     r.phase = "lobby";
     r.winner = "";
+    r.players = ps.filter((x) => x.online);
     for (const x of ps) {
       x.ready = false;
       x.hand = [];
     }
   } else if (r.phase === "lobby") {
-    if (k === "ready") p.ready = !p.ready;
+    if (k === "ready") p.ready = seatUpdate ? a.ready : !p.ready;
     else if (k === "rules") {
       check(isHost);
       const q = a.rules;
