@@ -76,7 +76,20 @@ function shuffle(a) {
 function check(ok, msg = "Действие недоступно") {
   if (!ok) throw Error(msg);
 }
-function view(r, id) {
+function setPhoto(player, value) {
+  if (value == null || value === "") {
+    delete player.photo;
+    delete player.photoId;
+    return;
+  }
+  check(
+    typeof value === "string" && value.length <= 16e3 && /^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+=*$/.test(value),
+    "Некорректное фото"
+  );
+  player.photo = value;
+  player.photoId = crypto.randomUUID();
+}
+function view(r, id, known = []) {
   const { players, deck, ids, pile, ...rest } = r;
   const me = players.findIndex((p) => p.id === id);
   check(me >= 0, "Вы вышли из комнаты");
@@ -91,7 +104,9 @@ function view(r, id) {
     race: index(r.race),
     winner: index(r.winner),
     players: players.map(
-      ({ name, ready, online, hand, moves, taken, avatar }, i) => ({
+      ({ name, ready, online, hand, moves, taken, avatar, photo, photoId }, i) => ({
+        photoId,
+        photo: photoId && Array.isArray(known) && known.includes(photoId) ? void 0 : photo,
         avatar: avatar ?? i,
         name,
         ready,
@@ -159,6 +174,7 @@ function act(r, id, a, t = Date.now()) {
       moves: 0,
       taken: 0
     };
+    setPhoto(p, a.photo);
     ps.push(p);
     log(p.name + " входит в комнату");
     bump();
@@ -196,6 +212,7 @@ function act(r, id, a, t = Date.now()) {
   const isHost = id === r.host;
   if (k === "avatar") {
     check(avatarOK(a.avatar), "Выберите аватар");
+    setPhoto(p, a.photo);
     p.avatar = a.avatar;
   } else if (k === "chat") {
     check(typeof a.text === "string" && a.text.trim() && a.text.length <= 240);
@@ -203,6 +220,7 @@ function act(r, id, a, t = Date.now()) {
   } else if (k === "close") {
     check(isHost);
     r.phase = "closed";
+    for (const member of ps) setPhoto(member, null);
   } else if (k === "leave") {
     log(p.name + " выходит");
     if (r.phase === "play" || r.phase === "done") {
@@ -362,7 +380,7 @@ async function request(db, id, a) {
     const notify = r.rev !== before || a.kind === "chat" || a.kind === "avatar";
     if (a.kind === "read" && !notify || await db.put(r, row?.version || 0, notify))
       return a.kind === "leave" ? null : {
-        ...view(r, id),
+        ...view(r, id, a.known),
         version: (row?.version || 0) + (a.kind === "read" && !notify ? 0 : 1)
       };
   }
@@ -389,7 +407,7 @@ Deno.serve(async (req) => {
     );
     if (!user) throw Error("Войдите снова");
     const body = await req.text();
-    if (body.length > 4096) throw Error("Запрос слишком длинный");
+    if (body.length > 18e3) throw Error("Запрос слишком длинный");
     const result = await request(
       {
         async get(code) {
