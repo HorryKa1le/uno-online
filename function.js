@@ -1,0 +1,367 @@
+// supabase/functions/table/index.ts
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+// supabase/functions/_shared/game.ts
+var colors = ["Красный", "Синий", "Зелёный", "Жёлтый"];
+var defaults = {
+  max: 10,
+  time: 120,
+  stack: true,
+  again: true,
+  uno: true,
+  auto: true,
+  locked: false
+};
+function room(code) {
+  return {
+    code,
+    signal: crypto.randomUUID(),
+    host: "",
+    players: [],
+    rules: { ...defaults },
+    phase: "lobby",
+    rev: 0,
+    turn: 0,
+    dir: 1,
+    color: 0,
+    debt: 0,
+    drawn: -1,
+    deck: [],
+    pile: [],
+    end: 0,
+    race: "",
+    spot: 0,
+    winner: "",
+    log: [],
+    ids: []
+  };
+}
+var color = (c) => Math.floor(c / 25);
+function face(c) {
+  if (c >= 100) return c >= 104 ? "+4" : "✦";
+  const i = c % 25;
+  return i < 19 ? String(Math.ceil(i / 2)) : ["+2", "⇄", "⊘"][Math.floor((i - 19) / 2)];
+}
+function legal(r, c) {
+  if (r.debt) return r.rules.stack && face(c).startsWith("+");
+  return (r.drawn < 0 || c === r.drawn) && (c >= 100 || color(c) === r.color || face(c) === face(r.pile.at(-1)));
+}
+function shuffle(a) {
+  for (let i = a.length - 1; i; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+function check(ok, msg = "Действие недоступно") {
+  if (!ok) throw Error(msg);
+}
+function view(r, id) {
+  const { players, deck, ids, pile, ...rest } = r;
+  const me = players.findIndex((p) => p.id === id);
+  check(me >= 0, "Вы вышли из комнаты");
+  const index = (key) => players.findIndex((p) => p.id === key);
+  return {
+    ...rest,
+    now: Date.now(),
+    me,
+    hand: players[me].hand,
+    pile: pile.slice(-3),
+    host: index(r.host),
+    race: index(r.race),
+    winner: index(r.winner),
+    players: players.map(({ name, ready, online, hand, moves, taken }) => ({
+      name,
+      ready,
+      online,
+      count: hand.length,
+      moves,
+      taken
+    }))
+  };
+}
+function act(r, id, a, t = Date.now()) {
+  const ps = r.players, k = a.kind;
+  function log(text, name = "") {
+    r.log.push({ text, name, time: t });
+    if (r.log.length > 100) r.log.shift();
+  }
+  function bump() {
+    r.rev++;
+  }
+  function clock() {
+    r.end = r.rules.time ? t + r.rules.time * 1e3 : 0;
+  }
+  function next(n = 1) {
+    r.turn = (r.turn + n * r.dir + ps.length * 2) % ps.length;
+    r.drawn = -1;
+    clock();
+  }
+  function take(p2, n) {
+    let i = 0;
+    for (; i < n; i++) {
+      if (!r.deck.length) {
+        if (r.pile.length <= 1) break;
+        const top = r.pile.pop();
+        r.deck = shuffle(r.pile);
+        r.pile = [top];
+      }
+      p2.hand.push(r.deck.pop());
+    }
+    p2.taken += i;
+    log(p2.name + " берёт карт: " + i);
+  }
+  function host() {
+    if (!ps.some((p2) => p2.id === r.host && p2.online))
+      r.host = ps.find((p2) => p2.online)?.id || ps[0]?.id || "";
+  }
+  let p = ps.find((p2) => p2.id === id);
+  if (k === "join" && !p) {
+    check(r.phase === "lobby", "Игра уже началась или комната закрыта");
+    check(!r.rules.locked, "Вход закрыт ведущим");
+    check(ps.length < r.rules.max, "Комната заполнена");
+    check(
+      typeof a.name === "string" && a.name.trim() && a.name.length <= 18,
+      "Введите имя до 18 символов"
+    );
+    check(!ps.some((x) => x.name === a.name.trim()), "Имя уже занято");
+    p = {
+      id,
+      name: a.name.trim(),
+      ready: false,
+      online: true,
+      seen: t,
+      hand: [],
+      moves: 0,
+      taken: 0
+    };
+    ps.push(p);
+    log(p.name + " входит в комнату");
+    bump();
+  }
+  check(p, "Войдите в комнату");
+  if (k !== "read") {
+    p.seen = t;
+    if (!p.online) {
+      p.online = true;
+      bump();
+    }
+  }
+  for (const x of ps)
+    if (x.online && t - x.seen > 48e3) {
+      x.online = false;
+      bump();
+    }
+  host();
+  if (r.phase === "play" && (r.end && t >= r.end || !ps[r.turn].online && t - ps[r.turn].seen > 6e4)) {
+    log("Время хода истекло");
+    if (r.debt || r.rules.auto && r.drawn < 0) take(ps[r.turn], r.debt || 1);
+    r.debt = 0;
+    r.race = "";
+    next();
+    bump();
+    return;
+  }
+  if (["join", "read", "ping"].includes(k)) return;
+  check(typeof a.op === "string" && a.op.length <= 64);
+  if (r.ids.includes(a.op)) return;
+  check(r.phase !== "closed", "Комната закрыта");
+  if (k !== "chat")
+    check(a.rev === r.rev, "Состояние изменилось. Повторите действие");
+  const isHost = id === r.host;
+  if (k === "chat") {
+    check(typeof a.text === "string" && a.text.trim() && a.text.length <= 240);
+    log(a.text.trim(), p.name);
+  } else if (k === "close") {
+    check(isHost);
+    r.phase = "closed";
+  } else if (k === "leave") {
+    log(p.name + " выходит");
+    if (r.phase === "play") {
+      p.online = false;
+      p.seen = t - 61e3;
+    } else ps.splice(ps.indexOf(p), 1);
+    host();
+    if (!ps.length) r.phase = "closed";
+  } else if (k === "reset") {
+    check(isHost && r.phase === "done");
+    r.phase = "lobby";
+    r.winner = "";
+    for (const x of ps) {
+      x.ready = false;
+      x.hand = [];
+    }
+  } else if (r.phase === "lobby") {
+    if (k === "ready") p.ready = !p.ready;
+    else if (k === "rules") {
+      check(isHost);
+      const q = a.rules;
+      check(
+        Number.isInteger(q.max) && q.max >= Math.max(2, ps.length) && q.max <= 10 && [0, 30, 60, 90, 120].includes(q.time)
+      );
+      for (const key of Object.keys(defaults)) {
+        check(typeof q[key] === typeof defaults[key]);
+        Object.assign(r.rules, { [key]: q[key] });
+      }
+    } else {
+      check(
+        k === "start" && isHost && ps.filter((x) => x.online).length >= 2,
+        "Нужны два игрока онлайн"
+      );
+      r.players = ps.filter((x) => x.online);
+      r.deck = shuffle(Array.from({ length: 108 }, (_, i) => i));
+      for (const x of r.players) {
+        x.hand = r.deck.splice(0, 7);
+        x.moves = x.taken = 0;
+      }
+      const c = r.deck.pop(), f = face(c);
+      r.phase = "play";
+      r.pile = [c];
+      r.turn = Math.floor(Math.random() * r.players.length);
+      r.dir = f === "⇄" ? -1 : 1;
+      r.color = c >= 100 ? Math.floor(Math.random() * 4) : color(c);
+      r.debt = f.startsWith("+") ? Number(f) : 0;
+      r.drawn = -1;
+      clock();
+      log("Старт · " + colors[r.color] + " " + f);
+      if (f === "⊘" || f === "⇄" && r.players.length === 2) next();
+    }
+  } else {
+    check(r.phase === "play");
+    if (k === "race") {
+      const target = ps.find((x) => x.id === r.race);
+      check(target, "Событие уже завершено");
+      if (target === p) log(p.name + " говорит UNO!");
+      else {
+        log(p.name + " ловит " + target.name + " · штраф +2");
+        take(target, 2);
+      }
+      r.race = "";
+    } else {
+      check(ps[r.turn] === p, "Сейчас чужой ход");
+      if (k === "draw") {
+        check(r.drawn < 0);
+        const n = p.hand.length;
+        if (!r.debt)
+          check(
+            !p.hand.some((c) => legal(r, c)),
+            "У вас есть подходящая карта"
+          );
+        take(p, r.debt || 1);
+        const last = p.hand.at(-1);
+        if (!r.debt && r.rules.again && p.hand.length > n && legal(r, last))
+          r.drawn = last;
+        else next();
+        r.debt = 0;
+      } else if (k === "pass") {
+        check(r.drawn >= 0);
+        next();
+      } else {
+        const c = a.card;
+        check(
+          k === "play" && p.hand.includes(c) && legal(r, c),
+          "Карта не подходит"
+        );
+        const f = face(c), col = c >= 100 ? a.color : color(c);
+        check(Number.isInteger(col) && col >= 0 && col < 4, "Выберите цвет");
+        p.moves++;
+        p.hand.splice(p.hand.indexOf(c), 1);
+        r.pile.push(c);
+        r.color = col;
+        log(p.name + " → " + f + " · " + colors[col]);
+        if (f === "⇄") r.dir *= -1;
+        if (f.startsWith("+")) r.debt += Number(f);
+        next(f === "⊘" || f === "⇄" && ps.length === 2 ? 2 : 1);
+        if (!p.hand.length) {
+          r.phase = "done";
+          r.winner = id;
+          r.end = r.debt = 0;
+          log("Победа · " + p.name);
+        } else if (p.hand.length === 1 && r.rules.uno) {
+          r.race = id;
+          r.spot = Math.random();
+        }
+      }
+      if (k !== "play" || p.hand.length !== 1) r.race = "";
+    }
+  }
+  r.ids.push(a.op);
+  if (r.ids.length > 256) r.ids.shift();
+  if (k !== "chat") bump();
+}
+
+// supabase/functions/_shared/service.ts
+async function request(db, id, a) {
+  const create = a.kind === "create";
+  for (let n = 0; n < 12; n++) {
+    const code = create ? String(1e5 + Math.floor(Math.random() * 9e5)) : a.code;
+    if (typeof code !== "string" || !/^\d{6}$/.test(code))
+      throw Error("Код состоит из шести цифр");
+    const row = create ? null : await db.get(code);
+    if (!row && !create) throw Error("Комната не найдена");
+    const r = row?.data || room(code), before = r.rev;
+    if (create) {
+      if (!Number.isInteger(a.max) || a.max < 2 || a.max > 10)
+        throw Error("Нужно от 2 до 10 мест");
+      r.rules.max = a.max;
+    }
+    act(r, id, create ? { ...a, kind: "join" } : a);
+    const notify = r.rev !== before || a.kind === "chat";
+    if (a.kind === "read" && !notify || await db.put(r, row?.version || 0, notify))
+      return a.kind === "leave" ? null : {
+        ...view(r, id),
+        version: (row?.version || 0) + (a.kind === "read" && !notify ? 0 : 1)
+      };
+  }
+  throw Error("Повторите попытку");
+}
+
+// supabase/functions/table/index.ts
+var headers = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "apikey, authorization, content-type, x-client-info",
+  "Content-Type": "application/json"
+};
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers });
+  try {
+    const client = createClient(
+      Deno.env.get("SUPABASE_URL"),
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")
+    );
+    const {
+      data: { user }
+    } = await client.auth.getUser(
+      (req.headers.get("authorization") || "").replace(/^Bearer /i, "")
+    );
+    if (!user) throw Error("Войдите снова");
+    const body = await req.text();
+    if (body.length > 4096) throw Error("Запрос слишком длинный");
+    const result = await request(
+      {
+        async get(code) {
+          const { data, error } = await client.from("rooms").select("data,version").eq("code", code).maybeSingle();
+          if (error) throw Error("Ошибка чтения");
+          return data;
+        },
+        async put(r, v, notify) {
+          const { data, error } = await client.rpc("save_room", {
+            payload: r,
+            expected: v,
+            notify_clients: notify
+          });
+          if (error) throw Error("Ошибка сохранения");
+          return data;
+        }
+      },
+      user.id,
+      JSON.parse(body)
+    );
+    return new Response(JSON.stringify(result), { headers });
+  } catch (e) {
+    return new Response(
+      JSON.stringify({ error: e instanceof Error ? e.message : "Ошибка" }),
+      { headers }
+    );
+  }
+});
