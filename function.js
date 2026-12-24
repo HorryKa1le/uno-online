@@ -26,7 +26,7 @@ var modes = {
   classic: ["Классика", "Ваши правила с обменами на 0 и 7."],
   mercy: [
     "Без пощады",
-    "Добавлены +6 и +10. Штраф можно перекрыть равным или большим. При 25 картах игрок выбывает."
+    "До 50 карт. Штрафы от +2 до +20 перекрываются равным или большим. 🎰 Слоты и ⚔ Казнь — правила в справке."
   ],
   flip: [
     "Переворот",
@@ -62,6 +62,7 @@ function room(code) {
     pile: [],
     end: 0,
     five: false,
+    slot: null,
     race: "",
     spot: 0,
     effect: null,
@@ -70,14 +71,23 @@ function room(code) {
     ids: []
   };
 }
+function spinSlot(u) {
+  return u < 0.01 ? "777" : u < 0.04 ? "🍋🍋🍋" : u < 0.16 ? "XXX" : u < 0.26 ? "🍒🍒⭐" : "🍋⭐🍒";
+}
 function base(c) {
+  if (c % 1e3 === 168) return Math.floor(c / 1e3) * 25;
+  c %= 1e3;
   if (c < 116 || c >= 156) return c;
   return Math.floor((c - 116) / 10) * 25 + (c - 116) % 10 * 2;
 }
 var isWild = (c) => base(c) % 200 >= 100;
-var color = (c) => isWild(c) ? 4 : (Math.floor(base(c) % 200 / 25) + (c >= 400 ? 2 : 0)) % 4;
+var color = (c) => isWild(c) ? 4 : (Math.floor(base(c) % 200 / 25) + (c % 1e3 >= 400 ? 2 : 0)) % 4;
 var flip = (c) => c >= 400 ? c - 200 : c + 200;
 function face(c) {
+  if (c % 1e3 === 168) return "0";
+  c %= 1e3;
+  if (c >= 156 && c < 168)
+    return c < 162 ? "+5" : c < 165 ? "⚔" : c < 167 ? "🎰" : "+20";
   const dark = c >= 400, two = c >= 200;
   c = base(c) % 200;
   if (c >= 108) return c >= 112 ? "+10" : "+6";
@@ -149,7 +159,7 @@ function view(r, id, known = []) {
         ready,
         online,
         out: players[i].out ?? 0,
-        count: players[i].out ? 25 : hand.length,
+        count: players[i].out ? 50 : hand.length,
         moves,
         taken
       })
@@ -181,7 +191,7 @@ function act(r, id, a, t = Date.now()) {
     r.drawn = -1;
     clock();
   }
-  function take(p2, n) {
+  function take(p2, n, stop) {
     let i = 0;
     for (; i < n; i++) {
       if (!r.deck.length) {
@@ -191,18 +201,21 @@ function act(r, id, a, t = Date.now()) {
         r.pile = [top];
       }
       p2.hand.push(r.deck.pop());
-      if (r.rules.mode === "mercy" && p2.hand.length >= 25) {
+      if (stop?.(p2.hand.at(-1)) || r.rules.mode === "mercy" && p2.hand.length >= 50) {
         i++;
         break;
       }
     }
     p2.taken += i;
     log(p2.name + " берёт карт: " + i);
-    if (r.rules.mode === "mercy" && p2.hand.length >= 25) {
+    eliminate(p2);
+  }
+  function eliminate(p2) {
+    if (r.rules.mode === "mercy" && p2.hand.length >= 50) {
       p2.out = ps.filter((x) => !x.out).length;
       r.deck = shuffle([...r.deck, ...p2.hand]);
       p2.hand = [];
-      log(p2.name + " выбывает · 25 карт");
+      log(p2.name + " выбывает · 50 карт");
       if (p2.out === 2) {
         const winner = ps.find((x) => !x.out);
         r.winner = winner.id;
@@ -261,6 +274,46 @@ function act(r, id, a, t = Date.now()) {
       bump();
     }
   host();
+  function uno(i) {
+    if (r.phase === "play" && r.rules.uno && ps[i].hand.length === 1) {
+      r.race = ps[i].id;
+      r.spot = Math.random();
+    }
+  }
+  function reward(cards, col) {
+    const slot = r.slot;
+    const actor = ps[slot.actor], other = ps[slot.target];
+    if (slot.result === "777") {
+      check(Number.isInteger(col) && col >= 0 && col < 4, "Выберите цвет");
+      r.color = col;
+      log("Джекпот · " + colors[col] + " · остальным +5");
+      for (const x of ps) if (x !== actor && !x.out) take(x, 5);
+      next(0);
+    } else {
+      check(
+        Array.isArray(cards) && cards.length === Math.min(5, actor.hand.length) && new Set(cards).size === cards.length && cards.every((c) => actor.hand.includes(c)),
+        "Выберите карты"
+      );
+      actor.hand = actor.hand.filter((c) => !cards.includes(c));
+      other.hand.push(...cards);
+      log(actor.name + " передаёт " + cards.length + " карт → " + other.name);
+      eliminate(other);
+      next();
+      if (!actor.hand.length) {
+        r.phase = "done";
+        r.end = 0;
+        r.winner = actor.id;
+        log("Победа · " + actor.name);
+      }
+    }
+    slot.pending = false;
+    uno(slot.actor);
+  }
+  if (r.phase === "play" && r.slot?.pending && t >= r.end) {
+    reward(ps[r.turn].hand.slice(0, 5), r.color);
+    bump();
+    return;
+  }
   function finishFive() {
     r.five = false;
     if (r.phase !== "play") return;
@@ -278,7 +331,7 @@ function act(r, id, a, t = Date.now()) {
     bump();
     return;
   }
-  if (!r.five && r.phase === "play" && (r.end && t >= r.end || !ps[r.turn].online && t - ps[r.turn].seen > 6e4)) {
+  if (!r.slot?.pending && !r.five && r.phase === "play" && (r.end && t >= r.end || !ps[r.turn].online && t - ps[r.turn].seen > 6e4)) {
     log("Время хода истекло");
     if (r.debt || r.rules.auto && r.drawn < 0) take(ps[r.turn], r.debt || 1);
     r.debt = 0;
@@ -317,6 +370,7 @@ function act(r, id, a, t = Date.now()) {
   } else if (k === "reset") {
     check(isHost && r.phase === "done");
     r.five = false;
+    r.slot = null;
     r.phase = "lobby";
     r.winner = "";
     r.players = ps.filter((x) => x.online);
@@ -348,10 +402,11 @@ function act(r, id, a, t = Date.now()) {
         "Нужны два игрока онлайн"
       );
       r.players = ps.filter((x) => x.online);
+      r.slot = null;
       r.deck = shuffle(
         Array.from(
-          { length: r.rules.mode === "mercy" ? 156 : 108 },
-          (_, i) => i + (r.rules.mode === "flip" ? 200 : 0)
+          { length: r.rules.mode === "mercy" ? 507 : 108 },
+          (_, i) => r.rules.mode === "mercy" ? Math.floor(i / 169) * 1e3 + i % 169 : i + (r.rules.mode === "flip" ? 200 : 0)
         )
       );
       r.five = false;
@@ -361,6 +416,13 @@ function act(r, id, a, t = Date.now()) {
         x.hand = r.deck.splice(0, 7);
         x.moves = x.taken = 0;
       }
+      if (r.rules.mode === "mercy" && isWild(r.deck.at(-1)))
+        r.deck.push(
+          ...r.deck.splice(
+            r.deck.findIndex((c2) => !isWild(c2)),
+            1
+          )
+        );
       if (face(r.deck.at(-1)) === "◐") {
         const i = r.deck.findIndex((c2) => face(c2) !== "◐");
         r.deck.push(...r.deck.splice(i, 1));
@@ -381,7 +443,10 @@ function act(r, id, a, t = Date.now()) {
   } else {
     check(r.phase === "play");
     check(!p.out, "Вы наблюдаете за партией");
-    if (r.five) {
+    if (r.slot?.pending) {
+      check(k === "reward" && ps[r.slot.actor] === p);
+      reward(a.cards, a.color);
+    } else if (r.five) {
       check(k === "five", "Нажмите на пятёрку справа");
       log(p.name + " первым нажимает на 5 · остальным +1");
       for (const x of ps) if (x !== p && !x.out) take(x, 1);
@@ -434,6 +499,8 @@ function act(r, id, a, t = Date.now()) {
           target === -1 || f === "7" && p.hand.length > count && Number.isInteger(target) && target >= 0 && target < ps.length && target !== actor && !ps[target].out,
           "Выберите соперника"
         );
+        if (f === "⚔")
+          check(typeof a.numeric === "boolean", "Выберите тип карты");
         p.moves++;
         for (const card of batch.slice(0, count)) {
           p.hand.splice(p.hand.indexOf(card), 1);
@@ -480,6 +547,35 @@ function act(r, id, a, t = Date.now()) {
           r.winner = id;
           r.end = r.debt = 0;
           log("Победа · " + p.name);
+        } else if (f === "⚔") {
+          log(
+            "Казнь · " + colors[col] + (a.numeric ? " · цифра" : " · действие")
+          );
+          take(
+            ps[r.turn],
+            50,
+            (x) => color(x) === col && /^[0-9]$/.test(face(x)) === a.numeric
+          );
+          next();
+          uno(actor);
+        } else if (f === "🎰") {
+          const result = spinSlot(Math.random());
+          let opposite = actor;
+          for (let i = 0; i < Math.floor(ps.filter((x) => !x.out).length / 2); i++)
+            opposite = advance(opposite, 1);
+          const pending = result === "777" || result === "🍋🍋🍋";
+          r.slot = { seq: r.rev + 1, actor, result, target: opposite, pending };
+          log("🎰 " + p.name + " · " + result);
+          if (pending) {
+            r.turn = actor;
+            r.end = t + 3e4;
+          } else {
+            if (result === "🍒🍒⭐") {
+              r.turn = actor;
+              log("Вишни · ещё ход");
+            } else take(p, result === "XXX" ? 9 : 1);
+            uno(actor);
+          }
         } else if (f === "5") {
           r.five = true;
           r.end = t + 1e4;
