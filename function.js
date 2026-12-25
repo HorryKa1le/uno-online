@@ -26,7 +26,7 @@ var modes = {
   classic: ["Классика", "Ваши правила с обменами на 0 и 7."],
   mercy: [
     "Без пощады",
-    "До 50 карт. Любые штрафы складываются. Слоты и две Казни — правила в справке."
+    "По умолчанию до 50 карт. Любые штрафы складываются. Слоты и две Казни — правила в справке."
   ],
   flip: [
     "Переворот",
@@ -61,6 +61,8 @@ function room(code) {
     deck: [],
     pile: [],
     end: 0,
+    trial: null,
+    tuning: { limit: 50, deal: 7, weights: {} },
     five: false,
     slot: null,
     race: "",
@@ -158,14 +160,48 @@ function view(r, id, known = []) {
         ready,
         online,
         out: players[i].out ?? 0,
-        count: players[i].out ? 50 : hand.length,
+        count: players[i].out ? r.tuning?.limit ?? 50 : hand.length,
         moves,
         taken
       })
     )
   };
 }
-function act(r, id, a, t = Date.now()) {
+var tuneFaces = [
+  "0",
+  "1",
+  "2",
+  "3",
+  "4",
+  "5",
+  "6",
+  "7",
+  "8",
+  "9",
+  "⇄",
+  "⊘",
+  "✦",
+  "+2",
+  "+4",
+  "+5",
+  "+6",
+  "+10",
+  "+20",
+  "Казнь",
+  "Моно",
+  "777",
+  "◐"
+];
+function act(r, id, a, t = Date.now(), admin = false) {
+  r.tuning ??= { limit: 50, deal: 7, weights: {} };
+  const limit = r.tuning.limit;
+  function mix(cards) {
+    if (!Object.keys(r.tuning.weights).length) return shuffle(cards);
+    return cards.map((c) => ({
+      c,
+      rank: -Math.log(1 - Math.random()) / (r.tuning.weights[face(c)] ?? 1)
+    })).sort((a2, b) => b.rank - a2.rank).map((x) => x.c);
+  }
   r.rules.mode ??= "classic";
   const ps = r.players, k = a.kind;
   function log(text, name = "") {
@@ -190,17 +226,17 @@ function act(r, id, a, t = Date.now()) {
     r.drawn = -1;
     clock();
   }
-  function take(p2, n, stop) {
+  function take(p2, n) {
     let i = 0;
     for (; i < n; i++) {
       if (!r.deck.length) {
         if (r.pile.length <= 1) break;
         const top = r.pile.pop();
-        r.deck = shuffle(r.pile);
+        r.deck = mix(r.pile);
         r.pile = [top];
       }
       p2.hand.push(r.deck.pop() % 1e4);
-      if (stop?.(p2.hand.at(-1)) || r.rules.mode === "mercy" && p2.hand.length >= 50) {
+      if (r.rules.mode === "mercy" && p2.hand.length >= limit) {
         i++;
         break;
       }
@@ -210,11 +246,11 @@ function act(r, id, a, t = Date.now()) {
     eliminate(p2);
   }
   function eliminate(p2) {
-    if (r.rules.mode === "mercy" && p2.hand.length >= 50) {
+    if (r.rules.mode === "mercy" && p2.hand.length >= limit) {
       p2.out = ps.filter((x) => !x.out).length;
-      r.deck = shuffle([...r.deck, ...p2.hand]);
+      r.deck = mix([...r.deck, ...p2.hand]);
       p2.hand = [];
-      log(p2.name + " выбывает · 50 карт");
+      log(p2.name + " выбывает · " + limit + " карт");
       if (p2.out === 2) {
         const winner = ps.find((x) => !x.out);
         r.winner = winner.id;
@@ -241,6 +277,10 @@ function act(r, id, a, t = Date.now()) {
     check(
       !/ерасыл|era/iu.test(a.name.normalize("NFKC")),
       "Этот ник недоступен. Выберите другой"
+    );
+    check(
+      admin || a.name.trim().toLowerCase() !== "mradmin",
+      "Имя администратора зарезервировано"
     );
     check(!ps.some((x) => x.name === a.name.trim()), "Имя уже занято");
     p = {
@@ -313,6 +353,17 @@ function act(r, id, a, t = Date.now()) {
     bump();
     return;
   }
+  function pull() {
+    const trial = r.trial, victim = ps[r.turn];
+    take(victim, 1);
+    trial.count++;
+    const c = victim.hand.at(-1);
+    if (victim.out || c == null || color(c) === trial.col && /^[0-9]$/.test(face(c)) === trial.numeric) {
+      r.trial = null;
+      log("Казнь завершена · " + trial.count + " карт");
+      next();
+    } else clock();
+  }
   function finishFive() {
     r.five = false;
     if (r.phase !== "play") return;
@@ -331,6 +382,11 @@ function act(r, id, a, t = Date.now()) {
     return;
   }
   if (!r.slot?.pending && !r.five && r.phase === "play" && (r.end && t >= r.end || !ps[r.turn].online && t - ps[r.turn].seen > 6e4)) {
+    if (r.trial) {
+      pull();
+      bump();
+      return;
+    }
     log("Время хода истекло");
     if (r.debt || r.rules.auto && r.drawn < 0) take(ps[r.turn], r.debt || 1);
     r.debt = 0;
@@ -370,6 +426,7 @@ function act(r, id, a, t = Date.now()) {
     check(isHost && r.phase === "done");
     r.five = false;
     r.slot = null;
+    r.trial = null;
     r.phase = "lobby";
     r.winner = "";
     r.players = ps.filter((x) => x.online);
@@ -380,7 +437,23 @@ function act(r, id, a, t = Date.now()) {
     }
   } else if (r.phase === "lobby") {
     if (k === "ready") p.ready = seatUpdate ? a.ready : !p.ready;
-    else if (k === "rules") {
+    else if (k === "tune") {
+      check(admin && isHost, "Только администратор комнаты");
+      const { limit: limit2, deal, weights } = a.tuning || {};
+      check(
+        Number.isInteger(limit2) && limit2 >= 10 && limit2 <= 50 && Number.isInteger(deal) && deal >= 2 && deal <= 9 && weights && typeof weights === "object",
+        "Проверьте лимиты"
+      );
+      const clean = {};
+      for (const [key, v] of Object.entries(weights)) {
+        check(
+          tuneFaces.includes(key) && typeof v === "number" && Number.isFinite(v) && v >= 0.1 && v <= 5
+        );
+        if (v !== 1) clean[key] = v;
+      }
+      r.tuning = { limit: limit2, deal, weights: clean };
+      log("Администратор изменил настройки колоды");
+    } else if (k === "rules") {
       check(isHost);
       const q = { ...a.rules, mode: a.rules?.mode ?? "classic" };
       check(
@@ -402,7 +475,7 @@ function act(r, id, a, t = Date.now()) {
       );
       r.players = ps.filter((x) => x.online);
       r.slot = null;
-      r.deck = shuffle(
+      r.deck = mix(
         Array.from(
           { length: r.rules.mode === "mercy" ? 507 : 108 },
           (_, i) => r.rules.mode === "mercy" ? Math.floor(i / 169) * 1e3 + i % 169 : i + (r.rules.mode === "flip" ? 200 : 0)
@@ -412,7 +485,7 @@ function act(r, id, a, t = Date.now()) {
       r.dark = false;
       for (const x of r.players) {
         delete x.out;
-        x.hand = r.deck.splice(0, 7);
+        x.hand = r.deck.splice(-r.tuning.deal);
         x.moves = x.taken = 0;
       }
       if (r.rules.mode === "mercy" && isWild(r.deck.at(-1)))
@@ -461,7 +534,10 @@ function act(r, id, a, t = Date.now()) {
       r.race = "";
     } else {
       check(ps[r.turn] === p, "Сейчас чужой ход");
-      if (k === "draw") {
+      if (r.trial) {
+        check(k === "draw", "Берите по одной карте");
+        pull();
+      } else if (k === "draw") {
         check(r.drawn < 0);
         const n = p.hand.length;
         take(p, r.debt || 1);
@@ -553,12 +629,8 @@ function act(r, id, a, t = Date.now()) {
           log(
             "Казнь · " + colors[col] + (a.numeric ? " · цифра" : " · действие")
           );
-          take(
-            ps[r.turn],
-            50,
-            (x) => color(x) === col && /^[0-9]$/.test(face(x)) === a.numeric
-          );
-          next();
+          r.trial = { numeric: a.numeric, col, count: 0 };
+          clock();
           uno(actor);
         } else if (f === "777") {
           const result = spinSlot(Math.random());
@@ -596,7 +668,7 @@ function act(r, id, a, t = Date.now()) {
 }
 
 // supabase/functions/_shared/service.ts
-async function request(db, id, a) {
+async function request(db, id, a, admin = false) {
   const create = a.kind === "create";
   for (let n = 0; n < 12; n++) {
     const code = create ? String(1e5 + Math.floor(Math.random() * 9e5)) : a.code;
@@ -610,7 +682,7 @@ async function request(db, id, a) {
         throw Error("Нужно от 2 до 10 мест");
       r.rules.max = a.max;
     }
-    act(r, id, create ? { ...a, kind: "join" } : a);
+    act(r, id, create ? { ...a, kind: "join" } : a, Date.now(), admin);
     const notify = r.rev !== before || a.kind === "chat" || a.kind === "avatar";
     if (a.kind === "read" && !notify || await db.put(r, row?.version || 0, notify))
       return a.kind === "leave" ? null : {
@@ -642,6 +714,31 @@ Deno.serve(async (req) => {
     if (!user) throw Error("Войдите снова");
     const body = await req.text();
     if (body.length > 18e3) throw Error("Запрос слишком длинный");
+    const action = JSON.parse(body);
+    const admin = user.id === "831b8eca-0f16-42e4-a147-423dee399a0a" && !user.is_anonymous;
+    const profile = admin ? "MrAdmin" : user.app_metadata?.player_login;
+    if (action.kind === "profile")
+      return new Response(JSON.stringify({ admin, login: profile || "" }), {
+        headers
+      });
+    if (action.kind === "newPlayer") {
+      if (!admin) throw Error("Нет доступа");
+      const { login, password } = action;
+      if (typeof login !== "string" || !/^[a-zA-Z0-9_-]{3,18}$/.test(login) || /era|^mradmin$/i.test(login))
+        throw Error("Недоступный логин");
+      if (typeof password !== "string" || password.length < 8 || password.length > 72)
+        throw Error("Пароль от 8 до 72 символов");
+      const { error } = await client.auth.admin.createUser({
+        email: login.toLowerCase() + "@uno-online.invalid",
+        password,
+        email_confirm: true,
+        app_metadata: { player_login: login }
+      });
+      if (error)
+        throw Error("Не удалось создать игрока. Проверьте логин и пароль");
+      return new Response(JSON.stringify({ ok: true }), { headers });
+    }
+    if (profile) action.name = profile;
     const result = await request(
       {
         async get(code) {
@@ -660,7 +757,8 @@ Deno.serve(async (req) => {
         }
       },
       user.id,
-      JSON.parse(body)
+      action,
+      admin
     );
     return new Response(JSON.stringify(result), { headers });
   } catch (e) {
