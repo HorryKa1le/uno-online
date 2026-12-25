@@ -26,7 +26,7 @@ var modes = {
   classic: ["Классика", "Ваши правила с обменами на 0 и 7."],
   mercy: [
     "Без пощады",
-    "До 50 карт. Штрафы от +2 до +20 перекрываются равным или большим. 🎰 Слоты и ⚔ Казнь — правила в справке."
+    "До 50 карт. Любые штрафы складываются. Слоты и две Казни — правила в справке."
   ],
   flip: [
     "Переворот",
@@ -75,19 +75,19 @@ function spinSlot(u) {
   return u < 0.01 ? "777" : u < 0.04 ? "🍋🍋🍋" : u < 0.16 ? "XXX" : u < 0.26 ? "🍒🍒⭐" : "🍋⭐🍒";
 }
 function base(c) {
-  if (c % 1e3 === 168) return Math.floor(c / 1e3) * 25;
+  if (c % 1e3 === 168) return Math.floor(c % 1e4 / 1e3) * 25;
   c %= 1e3;
   if (c < 116 || c >= 156) return c;
   return Math.floor((c - 116) / 10) * 25 + (c - 116) % 10 * 2;
 }
 var isWild = (c) => base(c) % 200 >= 100;
-var color = (c) => isWild(c) ? 4 : (Math.floor(base(c) % 200 / 25) + (c % 1e3 >= 400 ? 2 : 0)) % 4;
+var color = (c) => c >= 1e4 ? Math.floor(c / 1e4) - 1 : isWild(c) ? 4 : (Math.floor(base(c) % 200 / 25) + (c % 1e3 >= 400 ? 2 : 0)) % 4;
 var flip = (c) => c >= 400 ? c - 200 : c + 200;
 function face(c) {
   if (c % 1e3 === 168) return "0";
   c %= 1e3;
   if (c >= 156 && c < 168)
-    return c < 162 ? "+5" : c < 165 ? "⚔" : c < 167 ? "🎰" : "+20";
+    return c < 162 ? "+5" : c === 164 ? "Моно" : c < 165 ? "Казнь" : c < 167 ? "777" : "+20";
   const dark = c >= 400, two = c >= 200;
   c = base(c) % 200;
   if (c >= 108) return c >= 112 ? "+10" : "+6";
@@ -109,8 +109,7 @@ function copies(hand, card, mode) {
   ].slice(0, mode === "mercy" ? 3 : 2);
 }
 function legal(r, c) {
-  if (r.debt)
-    return r.rules.stack && face(c).startsWith("+") && (r.rules.mode !== "mercy" || Number(face(c)) >= Number(face(r.pile.at(-1))));
+  if (r.debt) return r.rules.stack && face(c).startsWith("+");
   return (r.drawn < 0 || c === r.drawn) && (isWild(c) || color(c) === r.color || face(c) === face(r.pile.at(-1)));
 }
 function shuffle(a) {
@@ -200,7 +199,7 @@ function act(r, id, a, t = Date.now()) {
         r.deck = shuffle(r.pile);
         r.pile = [top];
       }
-      p2.hand.push(r.deck.pop());
+      p2.hand.push(r.deck.pop() % 1e4);
       if (stop?.(p2.hand.at(-1)) || r.rules.mode === "mercy" && p2.hand.length >= 50) {
         i++;
         break;
@@ -465,11 +464,6 @@ function act(r, id, a, t = Date.now()) {
       if (k === "draw") {
         check(r.drawn < 0);
         const n = p.hand.length;
-        if (!r.debt)
-          check(
-            !p.hand.some((c) => legal(r, c)),
-            "У вас есть подходящая карта"
-          );
         take(p, r.debt || 1);
         const last = p.hand.at(-1);
         if (!p.out && !r.debt && r.rules.again && p.hand.length > n && legal(r, last))
@@ -499,7 +493,7 @@ function act(r, id, a, t = Date.now()) {
           target === -1 || f === "7" && p.hand.length > count && Number.isInteger(target) && target >= 0 && target < ps.length && target !== actor && !ps[target].out,
           "Выберите соперника"
         );
-        if (f === "⚔")
+        if (f === "Казнь")
           check(typeof a.numeric === "boolean", "Выберите тип карты");
         p.moves++;
         for (const card of batch.slice(0, count)) {
@@ -547,7 +541,15 @@ function act(r, id, a, t = Date.now()) {
           r.winner = id;
           r.end = r.debt = 0;
           log("Победа · " + p.name);
-        } else if (f === "⚔") {
+        } else if (f === "Моно") {
+          const shade = 1 + Math.floor(Math.random() * 4);
+          const victim = ps[r.turn];
+          victim.hand = victim.hand.map(
+            (x) => /^[0-9]$/.test(face(x)) ? shade * 1e4 + x % 1e4 : x
+          );
+          log("Моно · " + victim.name + " получает один цвет для всех цифр");
+          uno(actor);
+        } else if (f === "Казнь") {
           log(
             "Казнь · " + colors[col] + (a.numeric ? " · цифра" : " · действие")
           );
@@ -558,14 +560,14 @@ function act(r, id, a, t = Date.now()) {
           );
           next();
           uno(actor);
-        } else if (f === "🎰") {
+        } else if (f === "777") {
           const result = spinSlot(Math.random());
           let opposite = actor;
           for (let i = 0; i < Math.floor(ps.filter((x) => !x.out).length / 2); i++)
             opposite = advance(opposite, 1);
           const pending = result === "777" || result === "🍋🍋🍋";
           r.slot = { seq: r.rev + 1, actor, result, target: opposite, pending };
-          log("🎰 " + p.name + " · " + result);
+          log("Слоты · " + p.name + " · " + result);
           if (pending) {
             r.turn = actor;
             r.end = t + 3e4;
